@@ -1,0 +1,18 @@
+node_modules/
+
+# tsc smoke-test scratch dir (used during development)
+.smoke-build/
+
+# fence.jsonc backups created by the persist flow
+fence.jsonc.bak.*
+fence.json.bak.*
+
+# editor + OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# logs
+*.log
