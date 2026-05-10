@@ -42,6 +42,7 @@ import { resolveConfig, type ResolvedPolicy } from "./policy/resolve.js";
 import { canonicalize } from "./policy/match.js";
 import { decide, formatBlockReason, isFsTool, isWriteTool, type FsTool } from "./policy/decide.js";
 import { lintPolicy } from "./policy/lint.js";
+import { decideScaffold, scaffoldStarterConfig } from "./policy/scaffold.js";
 import { append as auditAppend, tail as auditTail, type AuditDecision } from "./audit.js";
 import { GrantStore, grantClass, type Grant } from "./grants/store.js";
 import { promptForBatch, promptForGrant } from "./grants/prompt.js";
@@ -235,6 +236,74 @@ export default function (pi: ExtensionAPI) {
 		grants.hydrate(found);
 	};
 
+	/**
+	 * Per-session memo so a user who declines the scaffold isn't re-prompted
+	 * on every `/fence reload` or pi-internal session_start re-fire.
+	 * Cleared on process restart — declining is a per-session decision.
+	 */
+	let scaffoldDeclinedThisSession = false;
+
+	/**
+	 * On a fresh session in a project with no fence config, offer to scaffold
+	 * pi-fence's starter `fence.jsonc`. Idempotent: subsequent calls within
+	 * the same session are no-ops once the user has decided.
+	 *
+	 * The starter template is opinionated (see `policy/starter-template.ts`):
+	 * it patches the gaps in fence's built-in `code` template that break
+	 * mise + language-toolchain installs under pi-fence. Users who decline
+	 * fall back to `code`'s default behavior (bash works; toolchain installs
+	 * may not). Users who accept get an editable JSONC committed to their
+	 * repo.
+	 */
+	const maybeOfferScaffold = async (ctx: ExtensionContext): Promise<void> => {
+		if (scaffoldDeclinedThisSession) return;
+		if (!ctx.hasUI) return; // headless: never prompt; user wires fence.jsonc upfront
+		if (!policy) return;
+
+		const decision = decideScaffold({ cwd, chain: policy.chain });
+		if (!decision.needed) {
+			// Project already has a config. Stay quiet.
+			return;
+		}
+		if (!decision.targetFile) return; // type guard; reason `ready-to-scaffold` always sets it
+
+		const confirmed = await ctx.ui.confirm(
+			"pi-fence: scaffold fence.jsonc?",
+			`This project has no fence policy.\n\n` +
+				`Pi-fence ships a starter tuned for agent workflows: mise / npm / language-toolchain\n` +
+				`installs work, project secrets (.env, *.pem, *.key) stay protected, common destructive\n` +
+				`commands (git push, npm publish, sudo, ...) are denied. You can edit the file freely\n` +
+				`afterwards; pi-fence won't overwrite it.\n\n` +
+				`Create ${decision.targetFile}?`,
+		);
+
+		if (!confirmed) {
+			scaffoldDeclinedThisSession = true;
+			ctx.ui.notify(
+				"pi-fence: skipped scaffolding. Run `/fence scaffold` later, or `/fence init` for a minimal stub. " +
+					"Without a project policy, mise + toolchain installs may fail (see pi-fence README).",
+				"info",
+			);
+			return;
+		}
+
+		const result = scaffoldStarterConfig(decision.targetFile);
+		if (!result.ok) {
+			ctx.ui.notify(`pi-fence: scaffold failed \u2014 ${result.error ?? "unknown error"}.`, "error");
+			scaffoldDeclinedThisSession = true; // don't loop on a persistent fs error
+			return;
+		}
+
+		// Re-resolve so the policy now reflects the just-written file.
+		await refreshPolicy();
+		refreshStatus(ctx);
+		ctx.ui.notify(
+			`pi-fence: created ${result.targetFile}. Consider committing it so teammates share the same policy. ` +
+				`Run \`/fence\` to inspect, or edit the file directly and \`/fence reload\`.`,
+			"info",
+		);
+	};
+
 	pi.on("session_start", async (_event, ctx) => {
 		const probe = detectFence();
 		fenceAvailable = probe.ok;
@@ -265,11 +334,8 @@ export default function (pi: ExtensionAPI) {
 			// session manager not ready yet on some startup paths; harmless
 		}
 
-		if (policy?.available && policy.chain.length === 0) {
-			ctx.ui.notify(
-				"pi-fence: no fence.jsonc detected. Run `/fence init` to create one, or your bash will use built-in defaults only.",
-				"info",
-			);
+		if (policy?.available) {
+			await maybeOfferScaffold(ctx);
 		}
 
 		if (policy) {
@@ -530,6 +596,39 @@ export default function (pi: ExtensionAPI) {
 				}
 				return;
 			}
+			if (sub === "scaffold") {
+				// Force pi-fence's starter template, even if the user previously
+				// declined the session_start prompt. Refuses to clobber an
+				// existing project config.
+				if (!policy) await refreshPolicy();
+				if (!policy) {
+					ctx.ui.notify("pi-fence: cannot scaffold; fence binary not available.", "error");
+					return;
+				}
+				const decision = decideScaffold({ cwd: ctx.cwd, chain: policy.chain });
+				if (!decision.needed) {
+					ctx.ui.notify(
+						`pi-fence: project already has a fence config (${decision.matchedConfig ?? "unknown"}). ` +
+							"Edit it directly, or remove it and re-run `/fence scaffold`.",
+						"info",
+					);
+					return;
+				}
+				if (!decision.targetFile) return;
+				const result = scaffoldStarterConfig(decision.targetFile);
+				if (!result.ok) {
+					ctx.ui.notify(`pi-fence: scaffold failed — ${result.error ?? "unknown error"}.`, "error");
+					return;
+				}
+				await refreshPolicy();
+				refreshStatus(ctx);
+				scaffoldDeclinedThisSession = false;
+				ctx.ui.notify(
+					`pi-fence: created ${result.targetFile}. Consider committing it.`,
+					"info",
+				);
+				return;
+			}
 			if (sub === "log") {
 				const n = parts[1] ? Math.max(1, Math.min(500, parseInt(parts[1], 10) || 20)) : 20;
 				const entries = auditTail(n);
@@ -546,7 +645,10 @@ export default function (pi: ExtensionAPI) {
 				ctx.ui.notify(lines.join("\n"), "info");
 				return;
 			}
-			ctx.ui.notify(`pi-fence: unknown subcommand "${sub}". Try /fence, /fence reload, /fence init, /fence log.`, "warning");
+			ctx.ui.notify(
+				`pi-fence: unknown subcommand "${sub}". Try /fence, /fence reload, /fence init, /fence scaffold, /fence log.`,
+				"warning",
+			);
 		},
 	});
 

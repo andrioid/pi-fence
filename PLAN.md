@@ -15,6 +15,22 @@ Status snapshot:
   rename + 3-deep .bak rotation; audit log at `~/.pi/agent/pi-fence.log`
   with daily rotation + 7-day retention; per-turn rate limiter with
   batch confirm at N=3; `/fence log [N]` slash command.
+- **Pass 3 (shipped):** project scaffolding. On `session_start` in a
+  git project with no `fence.jsonc`, prompt to write a vendored
+  starter template (`policy/starter-template.ts`) tuned for agent
+  workflows: mise infrastructure + nodejs.org + dl.google.com +
+  hashicorp + rust toolchain CDNs in the network allowlist,
+  `~/Library/Caches/**` in `allowWrite`, denyWrite patterns scoped to
+  `./**/*` instead of `**/*`. The template is self-contained (no
+  `extends`) because fence's slice-merge is append-only — a child
+  config cannot remove inherited rules, so we author the policy from
+  scratch to narrow the over-broad `**/*.pem` deny that breaks
+  `mise install go|node|...`. New `/fence scaffold` slash command
+  forces the prompt; existing `/fence init` keeps proxying to
+  `fence config init`. Idempotent: the prompt fires once per session
+  and is silenced as soon as a project-scoped config exists in the
+  resolved chain. See PLAN §"Starter template" for the snapshot
+  rationale and drift discussion.
 
 This document is the contract. If anything below is unclear or feels wrong
 when you pick this up, push back before writing code.

@@ -59,7 +59,12 @@ When pi-fence is loaded:
    so it survives fork/resume.
 4. Every block decision is appended to `~/.pi/agent/pi-fence.log` for
    forensics. Daily rotation, 7-day retention.
-5. The footer status indicator reflects the active state:
+5. On first run in a git project that has no `fence.jsonc`, pi-fence
+   prompts to scaffold one tuned for agent workflows (mise, npm,
+   language-toolchain installs). Decline once and pi-fence stays out
+   of the way until you ask via `/fence scaffold` or `/fence init`.
+   See [Project scaffolding](#project-scaffolding-default-behavior).
+6. The footer status indicator reflects the active state:
    - `🔒 fenced (bash + fs)` — both layers active
    - `🔒 fenced (bash) — no policy` — fence available, no
      `fence.jsonc` (FS layer is dormant; bash uses fence defaults)
@@ -101,45 +106,107 @@ pi --no-fence
 
 ## Configuration
 
-Pi-fence does not have its own configuration file. All policy lives in
-`fence.jsonc` (or `fence.json`), which is also the file consumed by the
-`fence` binary directly. Search order:
+All policy lives in `fence.jsonc` (or `fence.json`), the same file the
+`fence` binary itself consumes. Search order:
 
 1. `<project>/fence.jsonc` (project-local)
-2. `~/.config/fence/fence.jsonc` (global)
+2. `~/.config/fence/fence.jsonc` (user-global)
 
 If neither exists, fence runs with default-deny network and default-deny
 writes — see fence's [configuration reference][fence-config].
 
-The recommended starter is what `fence config init` produces —
-fence's own [docs/agents.md][fence-agents] points coding-agent users at
-the `code` template:
+### Project scaffolding (default behavior)
+
+The first time pi-fence runs in a git project that has no `fence.jsonc`,
+it prompts:
+
+```
+pi-fence: scaffold fence.jsonc?
+
+This project has no fence policy. Pi-fence ships a starter tuned for
+agent workflows: mise / npm / language-toolchain installs work, project
+secrets (.env, *.pem, *.key) stay protected, common destructive
+commands (git push, npm publish, sudo, ...) are denied. You can edit
+the file freely afterwards; pi-fence won't overwrite it.
+
+Create /path/to/repo/fence.jsonc?  [Y/n]
+```
+
+Accept and you get a self-contained `fence.jsonc` with a vetted policy
+(see [`policy/starter-template.ts`](./policy/starter-template.ts) for
+the authoritative source). The file is yours to commit, edit, or
+delete. Pi-fence treats its presence as authoritative and will not
+re-prompt or overwrite it.
+
+Decline and pi-fence stays out of the way for the rest of the session.
+You can re-run the prompt later via `/fence scaffold`, or get a
+minimal `extends: "code"` stub via `/fence init`.
+
+Why not just `extends: "code"`? The `code` template ships a
+`denyWrite: ["**/*.pem", "**/*.key", ...]` that's globally scoped, so
+it false-positives on legitimate package-manager extractions like Go's
+`crypto/tls/testdata/*.pem` and breaks `mise install go@…`,
+`mise install node@…`, native-module npm installs, etc. Fence's slice
+fields are append-only on `extends`, so a child config can't narrow
+those patterns. Pi-fence's starter sidesteps the problem by authoring
+the whole policy directly, with denyWrite scoped to the project tree
+and the agent-relevant CDNs (mise infrastructure, nodejs.org,
+dl.google.com, hashicorp, rust toolchains) in the network allowlist.
+For the full diff vs. the upstream `code` template, see the comment
+block in [`policy/starter-template.ts`](./policy/starter-template.ts).
+
+#### What the starter contains
+
+Network: every domain in fence's `code` template (LLM providers,
+GitHub, npmjs, pypi, crates.io, formulae.brew.sh, ...) plus the
+language-toolchain CDNs `*.jdx.dev`, `nodejs.org`, `dl.google.com`,
+`static.rust-lang.org`, `releases.hashicorp.com`. Same `deniedDomains`
+(metadata services, statsig, sentry).
+
+Filesystem: same `denyRead` (credentials, ssh keys, cloud creds).
+Same `allowWrite` plus `~/Library/Caches/**` (where mise's cache lives
+on macOS). `denyWrite` patterns scoped to `./**/*` instead of `**/*` —
+the agent still can't write `.env`/`*.pem`/`*.key` into your project,
+but tarball test fixtures extracted into caches no longer
+false-positive.
+
+Command: identical `deny` list to `code` — `git push`, `npm publish`,
+`sudo`, destructive `gh` subcommands, etc.
+
+#### Drift from upstream `code`
+
+The starter is a pinned snapshot of fence's `code` template plus the
+adjustments above. When fence ships a new version of `code` (a new
+allowed domain, a new writable cache dir), pi-fence's snapshot does
+not auto-update. Periodic resync recipe:
+
+```bash
+diff <(jq -S '.network, .filesystem, .command' \
+        < fence.jsonc 2>/dev/null) \
+     <(fence config show --template code | jq -S '.network, .filesystem, .command')
+```
+
+The template is versioned via `STARTER_TEMPLATE_VERSION` in
+[`policy/starter-template.ts`](./policy/starter-template.ts) so you
+can tell at a glance which generation a project's `fence.jsonc` was
+scaffolded from.
+
+#### Bypass / opt-out
+
+- One session: `pi --no-fence`.
+- This project: decline the scaffold prompt; pi-fence stays out of
+  the way until you accept (or run `/fence scaffold`/`/fence init`).
+- Don't want pi-fence loaded at all: remove
+  `~/.pi/agent/extensions/pi-fence`.
+
+### Manual configuration
+
+If you'd rather hand-roll your fence.jsonc, the standard fence form
+works fine and pi-fence will respect it:
 
 ```jsonc
 {
   "$schema": "https://raw.githubusercontent.com/Use-Tusk/fence/main/docs/schema/fence.schema.json",
-  "extends": "code"
-}
-```
-
-That's enough for most projects. The `code` template gives you:
-
-- Reads default-allow, with `denyRead` carving out common secret
-  locations (`~/.ssh/id_*`, `~/.aws/**`, `~/.gnupg/**`, `~/.netrc`,
-  cloud-provider creds, etc.)
-- Writes restricted to the project + `/tmp` + per-tool config dirs
-  (`~/.cache/**`, `~/.claude/**`, `~/.pi/**`, etc.)
-- `denyWrite` for `**/.env`, `**/*.key`, `**/*.pem`, `**/*.p12`,
-  `**/*.pfx`
-- A network allowlist covering LLM providers, package registries,
-  GitHub, formulae.brew.sh, and similar
-- Command denies for `git push`, `npm publish`, `sudo`, dangerous
-  `gh` subcommands
-
-Project-specific overrides go in the same file, e.g.:
-
-```jsonc
-{
   "extends": "code",
   "network": {
     "allowedDomains": ["private-registry.company.com"]
@@ -149,6 +216,13 @@ Project-specific overrides go in the same file, e.g.:
   }
 }
 ```
+
+If you go this route on macOS and use mise, expect the issues
+described above (mise install of source toolchains fails on the
+broad pem/key deny). Either scope your own `denyWrite` to `./**/*`
+patterns and add `~/Library/Caches/**` to `allowWrite`, or accept
+that toolchain installs need to happen outside pi-fence (`pi --no-fence`
+or a separate terminal).
 
 [fence-agents]: https://github.com/Use-Tusk/fence/blob/main/docs/agents.md
 [fence-config]: https://github.com/Use-Tusk/fence/blob/main/docs/configuration.md
@@ -198,7 +272,14 @@ have a specific reason to deny reads.
   session grants.
 - `/fence reload` — re-run `fence config show` and refresh the cached
   policy. Use after editing `fence.jsonc` mid-session.
-- `/fence init` — proxy to `fence config init` in cwd.
+- `/fence scaffold` — write pi-fence's starter `fence.jsonc` to the
+  project root. Refuses to clobber an existing config; use this if
+  you previously declined the session_start prompt or want to upgrade
+  a minimal `extends: "code"` stub.
+- `/fence init` — proxy to `fence config init` in cwd. Writes the
+  minimal `extends: "code"` stub fence ships by default. Prefer
+  `/fence scaffold` for projects you actually want pi-fence to
+  manage.
 - `/fence log [N]` — tail the last `N` audit log entries (default 20,
   cap 500).
 
@@ -447,6 +528,33 @@ from writing to the most dangerous of these locations
 (`~/.pi/agent/extensions/`, `~/.pi/agent/skills/`,
 `~/.config/fence/`). Other Pi-internal paths are unprotected by design.
 
+### 13. Pi-fence ships an opinionated policy snapshot
+
+The scaffolded `fence.jsonc` is a vendored snapshot of fence's `code`
+template plus the adjustments described in
+[Project scaffolding](#project-scaffolding-default-behavior). When fence
+upgrades the `code` template upstream (e.g. adds a new domain to
+`allowedDomains`), pi-fence's snapshot does not auto-update. You may
+be running on a slightly stale baseline.
+
+This is the trade for solving the `**/*.pem` deny problem at all:
+fence's slice fields are append-only on `extends`, so the only way
+to narrow an inherited deny is to author the policy from scratch.
+Pi-fence pays for that by owning a small ongoing sync burden against
+upstream `code`.
+
+Practical mitigations:
+
+- The starter is intentionally short and human-readable; review before
+  committing to a shared repo.
+- Bump pi-fence periodically; new releases ship a refreshed snapshot.
+- Run the diff recipe in
+  [Project scaffolding](#project-scaffolding-default-behavior) when
+  fence ships a `code` update you care about.
+- If you want fence's `code` template *as fence ships it today*, run
+  `/fence init` instead of `/fence scaffold` and accept the mise/npm
+  toolchain-install gap.
+
 ## Threat model summary
 
 **Pi-fence stops:**
@@ -481,9 +589,13 @@ See [`PLAN.md`](./PLAN.md) for the full design and build plan.
 - **Pass 2** (shipped): interactive grants
   (once / session / persist / deny), persist-to-`fence.jsonc` flow,
   audit log with daily rotation.
+- **Pass 3** (shipped): project scaffolding with vetted starter
+  template, `/fence scaffold` slash command, mise/toolchain CDNs in
+  the network allowlist, project-scoped denyWrite patterns.
 - **Future** (no pass scheduled): rolling-window rate limiter,
   `--allow-unfenced` headless guard, `fs.watch`-based auto-reload,
-  Linux append-only audit log via `chattr +a`.
+  Linux append-only audit log via `chattr +a`, drift detection vs.
+  upstream `code` template.
 
 ## License
 
